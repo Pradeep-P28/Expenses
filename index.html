@@ -793,7 +793,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#14B8A6;box-sh
     </div>
     <div class="dn-sub" id="dayNavSub"></div>
     <div class="cards" style="grid-template-columns:repeat(3,1fr);">
-      <div class="card dash-link" data-goto="history" role="button" tabindex="0"><div class="label">Total expenses</div><div class="value" id="totalExpensesVal">₹0</div><div class="hint" style="margin-top:2px;">Total up to this date</div></div>
+      <div class="card dash-link" data-goto="history" role="button" tabindex="0"><div class="label">Total expenses</div><div class="value" id="totalExpensesVal">₹0</div><div class="hint" id="totalExpensesSub" style="margin-top:2px;">This month</div></div>
       <div class="card i-owe dash-link" data-goto="lend" role="button" tabindex="0"><div class="label">Total liabilities</div><div class="value" id="iOweVal">₹0</div><div class="hint" style="margin-top:2px;">Amount owed to others</div></div>
       <div class="card owe-me dash-link" data-goto="lend" role="button" tabindex="0"><div class="label">Total receivables</div><div class="value" id="owedToMeVal">₹0</div><div class="hint" style="margin-top:2px;">Amount owed by others</div></div>
     </div>
@@ -1671,7 +1671,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#14B8A6;box-sh
     if(!docRef) return;
     saveChain = saveChain.then(function(){ return docRef.set(data); }).then(function(){ lastCloudOk = Date.now(); lastCloudErr = ''; }).catch(function(e){ console.error('cloud save failed', e); lastCloudErr = (e && (e.code||e.message)) ? String(e.code||'')+' '+String(e.message||'') : 'unknown error'; setSyncStatus('Cloud save failed — changes are only on this device. '+lastCloudErr.slice(0,90)); });
   }
-  function saveData(){ localDirty = true; saveLocal(); cloudSave(); if(typeof scheduleReminderSync==='function') scheduleReminderSync(); }
+  function saveData(){ localDirty = true; saveLocal(); cloudSave(); if(typeof scheduleReminderSync==='function') scheduleReminderSync(); if(typeof checkBudgetAlertsSoon==='function') checkBudgetAlertsSoon(); }
   function startFirestoreSync(user){
     const uid = user.uid;
     docRef = firestore.collection('users').doc(uid);
@@ -3386,6 +3386,32 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#14B8A6;box-sh
     if(!p.reminder || !p.reminder.dueDate) return '';
     return '<div class="hint" style="margin:2px 0 0; font-size:0.72rem;">🔔 Due '+new Date(p.reminder.dueDate+'T00:00:00').toLocaleDateString(CA_LOC(),{day:'2-digit',month:'short',year:'numeric'})+' · '+escapeHtml(reminderSummary(p))+'</div>';
   }
+  // ---------- Budget bucket alerts: warn at 80% used (last 20% left) and again when over ----------
+  function checkBudgetAlerts(){
+    if(!currentUid || !data || !data.budget) return 0;
+    const cyc = budgetCycleBounds(0), total = budgetAmountFor(cyc.key);
+    if(!(total>0)) return 0;
+    data.notifications = data.notifications || [];
+    let added = 0;
+    allocsFor(cyc.key).forEach(function(a){
+      const planned = total*(a.percent||0)/100; if(!(planned>0)) return;
+      const actual = currentMonthActualFor(a.name, cyc), ratio = actual/planned;
+      const lvl = ratio>=1 ? 'over' : (ratio>=0.8 ? 'near' : null); if(!lvl) return;
+      const key = 'budget|'+cyc.key+'|'+a.id+'|'+lvl;
+      if(data.notifications.some(function(n){ return n.key===key; })) return;
+      const left = planned-actual, pct = Math.round(ratio*100);
+      const title = lvl==='over' ? '🚨 '+a.name+' budget exceeded' : '⚠️ '+a.name+' budget almost used';
+      const body = lvl==='over' ? 'You spent '+money(actual)+' of '+money(planned)+' ('+pct+'%) — '+money(actual-planned)+' over.' : 'You have used '+pct+'% ('+money(actual)+' of '+money(planned)+'). Only '+money(left)+' left.';
+      data.notifications.push({ id:uid(), key:key, itemId:a.id, title:title, body:body, dueDate:cyc.end, at:new Date().toISOString(), read:false });
+      if(isCapacitorNative()) nativeNotifyNow(title, body);
+      else { if(!('Notification' in window && Notification.permission==='granted')) showToast(title, 3500); fireBrowserNotification(title, body); }
+      added++;
+    });
+    if(added){ if(data.notifications.length>300) data.notifications = data.notifications.slice(-300); saveData(); updateNotifBadge(); if(currentTabName==='notifications') renderNotifications(true); }
+    return added;
+  }
+  let bdgTimer = null;
+  function checkBudgetAlertsSoon(){ clearTimeout(bdgTimer); bdgTimer = setTimeout(function(){ try{ checkBudgetAlerts(); }catch(e){ console.error('budget alert check failed', e); } }, 600); }
   function processReminders(){
     if(!currentUid || !data || !data.budget) return 0;
     const now = new Date(), today = todayISO(), staleBefore = addDaysISO(today,-60);
@@ -3407,6 +3433,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#14B8A6;box-sh
       if(r.fired.length>60) r.fired = r.fired.slice(-60);
     });
     if(changed){ saveData(); }
+    checkBudgetAlerts();
     if(added){ showToast('🔔 '+added+' new payment reminder'+(added>1?'s':''), 3200); }
     updateNotifBadge();
     if(currentTabName==='notifications' && added) renderNotifications(true);
@@ -3967,7 +3994,8 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#14B8A6;box-sh
     const personBal = asOf(computePersonBalances);
     const owedToMe = Object.values(personBal).filter(function(b){return b>0;}).reduce(function(s,b){return s+b;},0);
     const iOwe = Object.values(personBal).filter(function(b){return b<0;}).reduce(function(s,b){return s+Math.abs(b);},0);
-    const allTimeExpenses = asOf(function(){ return data.transactions.filter(function(t){return t.type==='expense';}).reduce(function(s,t){return s+t.amount;},0); });
+    const mStart = dayISO.slice(0,8)+'01', mEnd = dayISO.slice(0,8)+'31';
+    const monthExpenses = data.transactions.filter(function(t){ return t.type==='expense' && t.date>=mStart && t.date<=mEnd; }).reduce(function(s,t){ return s+t.amount; },0);
     document.getElementById('dashDayCards').style.display = dayMode ? '' : 'none';
     if(dayMode){
       document.getElementById('dayOpenVal').textContent = money(withTxUpTo(addDaysISO(dayISO,-1), computeTotals).totalBalance);
@@ -3996,7 +4024,8 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:#14B8A6;box-sh
     document.getElementById('totalSavingsVal').textContent = money(totals.totalSavings);
     document.getElementById('owedToMeVal').textContent = money(owedToMe);
     document.getElementById('iOweVal').textContent = money(iOwe);
-    document.getElementById('totalExpensesVal').textContent = money(allTimeExpenses);
+    document.getElementById('totalExpensesVal').textContent = money(monthExpenses);
+    document.getElementById('totalExpensesSub').textContent = new Date(dayISO+'T00:00:00').toLocaleDateString(CA_LOC(),{month:'long',year:'numeric'});
     const invT = investmentsTotals();
     document.getElementById('netWorthVal').textContent = money(totals.totalBalance + totals.totalSavings + owedToMe - iOwe + invT.value);
     const nwSub = document.getElementById('netWorthSub');
